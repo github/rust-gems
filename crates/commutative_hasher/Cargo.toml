@@ -21,7 +21,7 @@ default = []
 serde = ["dep:serde"]
 
 [dependencies]
-curve25519-dalek = { version = "5.0", features = ["digest"] }
+curve25519-dalek = { version = "5.1", features = ["digest"] }
 dataview = "1.0"
 digest = "0.11"
 hex = "0.4"
