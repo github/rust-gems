@@ -93,6 +93,20 @@ automaton state (e.g. cloned across branches while traversing a trie). Callers t
 already-folded bytes can feed them with `append_byte` (using the re-exported `index_fold_char` to
 fold identically), and `consume_first` drains a single leading gram to shrink retained state.
 
+### Case-aware indexes
+
+A case-aware index extracts grams from ASCII-folded text and records which spellings of each gram
+occur. `collect_sparse_grams_folded` reads the original bytes and yields exactly the grams of
+`collect_sparse_grams_deque(&content.to_ascii_lowercase(), ..)`, plus the `GramSpelling` (letter and
+uppercase masks, one bit per gram byte) of every occurrence; `collect_sparse_grams_folded_premix`
+reports `NGram::from_premix_key` keys so callers can deduplicate before the final mix.
+
+On the query side, `append_byte_with_case`, `consume_first_with_case` and `flush_with_case` take a
+per-byte `QueryCase` (lower, upper or free) and report a `GramCase` (letters, fixed-upper and
+fixed-lower masks) for every emitted gram. `state_with_case()` also drives `Eq`/`Hash`, so states
+with different case requirements never compare equal. How the masks are grouped or stored is up to
+the caller.
+
 ## Performance
 
 Throughput on an Apple M4 Max (the ~15 KB `benchmarks/fixtures/sample_code.txt` corpus):
