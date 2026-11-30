@@ -15,3 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Document why group_ops uses from_le_bytes instead of from_ne_bytes
 - Update ctrl tags immediately during sort_by_hash insertion sort
 - Fix panic-unwind double-drop in sort_by_hash and big-endian group_ops
+
+## [0.1.0] - 2026-06-15
+
+### Added
+
+- Initial release of `HashSortedMap` with hash-prefix-ordered groups, `sort_by_hash()` and hash-ordered iterators (`Iter`, `IterMut`, `IntoIter`) enabling sorted iteration and linear-time merging, `Entry` API (`Entry`, `OccupiedEntry`, `VacantEntry`), and the explicit `SortingHash` hasher trait.
