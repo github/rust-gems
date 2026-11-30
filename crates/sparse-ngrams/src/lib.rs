@@ -38,11 +38,15 @@
 //! }
 //! ```
 
+mod case;
 mod extract;
 mod ngram;
 mod query;
 mod table;
+#[cfg(test)]
+mod test_util;
 
+pub use case::{GramCase, GramSpelling, QueryCase};
 pub use ngram::NGram;
 pub use query::QueryGrams;
 pub use table::bigram_priority;
@@ -55,5 +59,6 @@ pub use casefold::index_fold_char;
 pub const MAX_SPARSE_GRAM_SIZE: usize = 8;
 
 pub use extract::{
-    collect_sparse_grams, collect_sparse_grams_deque, collect_sparse_grams_scan, max_sparse_grams,
+    collect_sparse_grams, collect_sparse_grams_deque, collect_sparse_grams_folded,
+    collect_sparse_grams_folded_premix, collect_sparse_grams_scan, max_sparse_grams,
 };

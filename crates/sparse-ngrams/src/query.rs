@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use casefold::index_fold_char;
 
 use crate::MAX_SPARSE_GRAM_SIZE;
+use crate::case::{GramCase, QueryCase, is_letter, letters_of_aligned, push_bit, window_bits};
 use crate::ngram::NGram;
 use crate::table::{bigram_h, bigram_priority_rolling};
 
@@ -119,19 +120,25 @@ pub struct QueryGrams {
     content_end_idx: u32,
     /// Rolling `H` value of the first byte of the next bigram to score.
     h: u32,
+    /// Bit windows over the bytes of `content` (newest byte in bit 7, see `window_bits`): which
+    /// letters the query fixes to uppercase or lowercase. They shift in lockstep with `content`, so
+    /// a gram's case masks need no position bookkeeping. Bytes added without a case requirement are
+    /// free, i.e. they set neither `upper` nor `lower`.
+    upper: u8,
+    lower: u8,
 }
 
 impl Eq for QueryGrams {}
 
 impl PartialEq for QueryGrams {
     fn eq(&self, other: &Self) -> bool {
-        self.state() == other.state()
+        self.state_with_case() == other.state_with_case()
     }
 }
 
 impl Hash for QueryGrams {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.state().hash(state);
+        self.state_with_case().hash(state);
     }
 }
 
@@ -142,6 +149,8 @@ impl Default for QueryGrams {
             queue: Queue::new(),
             content_end_idx: 0,
             h: 0,
+            upper: 0,
+            lower: 0,
         }
     }
 }
@@ -181,6 +190,32 @@ impl QueryGrams {
         (content_len, self.content & mask)
     }
 
+    /// [`state`](Self::state) extended by the case requirements of the retained bytes.
+    ///
+    /// The [`GramCase`] describes the whole active window: bit `i` is the `i`-th retained byte in
+    /// reading order (the oldest retained byte is bit 0). Its `letters` follow from the content; its
+    /// `upper` and `lower` masks are the letters whose [`QueryCase`] is `Upper` or `Lower`. Free
+    /// letters and bytes that are not letters leave no trace, so two states are equal exactly when
+    /// they retain the same bytes with the same effective requirements.
+    ///
+    /// [`PartialEq`], [`Eq`] and [`Hash`] are defined in terms of this value. For a state that was
+    /// only fed through the methods without a case argument no byte has a requirement, so they
+    /// compare exactly like [`state`](Self::state).
+    #[inline]
+    pub fn state_with_case(&self) -> (u32, u64, GramCase) {
+        let (len, content) = self.state();
+        let window = |bits: u8| window_bits(bits, len as usize, 0);
+        let aligned = content
+            .checked_shl((MAX_SPARSE_GRAM_SIZE as u32 - len) * 8)
+            .unwrap_or(0);
+        let case = GramCase {
+            letters: letters_of_aligned(aligned),
+            upper: window(self.upper),
+            lower: window(self.lower),
+        };
+        (len, content, case)
+    }
+
     /// Returns the smallest active boundary priority, or `u32::MAX` when there is no active
     /// boundary left to consume.
     ///
@@ -215,9 +250,14 @@ impl QueryGrams {
         }
     }
 
-    fn extract_gram<F>(&mut self, begin_index: u32, end_index: u32, consumer: &mut F)
-    where
-        F: FnMut(NGram, u32, Option<u8>, &[u8]),
+    #[inline]
+    fn extract_gram<const CASED: bool, F>(
+        &mut self,
+        begin_index: u32,
+        end_index: u32,
+        consumer: &mut F,
+    ) where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
     {
         debug_assert!(end_index >= begin_index);
         debug_assert!(end_index <= self.content_end_idx);
@@ -237,11 +277,24 @@ impl QueryGrams {
         // clamp never changes the slice. It is what makes the bound *statically* provable: without
         // it the slicing keeps a bounds-check panic path alive, and that observable side effect
         // stops the optimizer from eliminating the byte buffer for consumers that ignore it.
+        let case = if CASED {
+            // The gram ends `dist` bytes before the newest one, which is where the bit windows need
+            // to be read.
+            let window = |bits: u8| window_bits(bits, len, dist as usize);
+            GramCase {
+                letters: letters_of_aligned(aligned),
+                upper: window(self.upper),
+                lower: window(self.lower),
+            }
+        } else {
+            GramCase::default()
+        };
         consumer(
             NGram::from_window(aligned, len),
             end_index,
             follow,
             &bytes[..len.min(MAX_SPARSE_GRAM_SIZE)],
+            case,
         );
     }
 
@@ -265,9 +318,48 @@ impl QueryGrams {
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8]),
     {
+        self.append_byte_impl::<false, _>(
+            right,
+            QueryCase::Free,
+            &mut |gram, end, follow, bytes, _| consumer(gram, end, follow, bytes),
+        );
+    }
+
+    /// Appends a single already index-folded byte together with the case requirement of the query
+    /// at this byte.
+    ///
+    /// Behaves exactly like [`append_byte`](Self::append_byte) (same grams, same positions), and
+    /// additionally passes the consumer the [`GramCase`] of every emitted gram: which of its
+    /// bytes are letters and which of those the query fixes to uppercase or lowercase; the rest of
+    /// the letters are free (see [`QueryCase`]). The masks are computed from the requirements of
+    /// the bytes the gram actually covers, regardless of how the state got there (also after
+    /// [`consume_first_with_case`](Self::consume_first_with_case)). Mixing this with the methods
+    /// without a case argument is allowed; bytes appended by those are free.
+    ///
+    /// The consumer is [`FnMut(NGram, u32, Option<u8>, &[u8], GramCase)`](Self#consumer-callback).
+    pub fn append_byte_with_case<F>(&mut self, right: u8, case: QueryCase, mut consumer: F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
+        self.append_byte_impl::<true, _>(right, case, &mut consumer);
+    }
+
+    #[inline]
+    fn append_byte_impl<const CASED: bool, F>(
+        &mut self,
+        right: u8,
+        case: QueryCase,
+        consumer: &mut F,
+    ) where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
         let left = (self.content & 0xFF) as u8;
         self.content_end_idx += 1;
         self.content = (self.content << 8) | right as u64;
+        // Without a case requirement (`!CASED`) the byte is free: it sets neither window bit.
+        let letter = if CASED { is_letter(right) } else { 0 };
+        self.upper = push_bit(self.upper, letter & u8::from(case == QueryCase::Upper));
+        self.lower = push_bit(self.lower, letter & u8::from(case == QueryCase::Lower));
 
         let idx = self.content_end_idx;
 
@@ -285,12 +377,12 @@ impl QueryGrams {
                 let mut begin = self.queue.pop_front_idx();
                 while !self.queue.is_empty() && self.queue.front_value() == priority {
                     let end = self.queue.pop_front_idx();
-                    self.extract_gram(begin, end, &mut consumer);
+                    self.extract_gram::<CASED, _>(begin, end, consumer);
                     begin = end;
                 }
                 self.queue.clear();
                 self.queue.push(PosState { index: idx, value });
-                self.extract_gram(begin, idx, &mut consumer);
+                self.extract_gram::<CASED, _>(begin, idx, consumer);
             } else {
                 self.queue.push(PosState { index: idx, value });
             }
@@ -298,23 +390,42 @@ impl QueryGrams {
             {
                 let begin = self.queue.pop_front_idx();
                 let end = self.queue.front_idx();
-                self.extract_gram(begin, end, &mut consumer);
+                self.extract_gram::<CASED, _>(begin, end, consumer);
             }
         }
     }
 
     /// Flushes all buffered characters and emits remaining grams.
-    pub fn flush<F>(mut self, mut consumer: F)
+    pub fn flush<F>(self, mut consumer: F)
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8]),
     {
+        self.flush_impl::<false, _>(&mut |gram, end, follow, bytes, _| {
+            consumer(gram, end, follow, bytes)
+        });
+    }
+
+    /// [`flush`](Self::flush) with the [`GramCase`] of every emitted gram; see
+    /// [`append_byte_with_case`](Self::append_byte_with_case).
+    pub fn flush_with_case<F>(self, mut consumer: F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
+        self.flush_impl::<true, _>(&mut consumer);
+    }
+
+    #[inline]
+    fn flush_impl<const CASED: bool, F>(mut self, consumer: &mut F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
         if self.content_end_idx == 2 {
-            self.extract_gram(2, 2, &mut consumer);
+            self.extract_gram::<CASED, _>(2, 2, consumer);
         } else {
             while self.queue.len > 1 {
                 let begin = self.queue.pop_front_idx();
                 let end = self.queue.front_idx();
-                self.extract_gram(begin, end, &mut consumer);
+                self.extract_gram::<CASED, _>(begin, end, consumer);
             }
         }
     }
@@ -324,14 +435,34 @@ impl QueryGrams {
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8]),
     {
+        self.consume_first_impl::<false, _>(&mut |gram, end, follow, bytes, _| {
+            consumer(gram, end, follow, bytes)
+        });
+    }
+
+    /// [`consume_first`](Self::consume_first) with the [`GramCase`] of the emitted gram; see
+    /// [`append_byte_with_case`](Self::append_byte_with_case). The case requirements of the
+    /// retained bytes stay part of the state when it collapses to its last byte.
+    pub fn consume_first_with_case<F>(&mut self, mut consumer: F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
+        self.consume_first_impl::<true, _>(&mut consumer);
+    }
+
+    #[inline]
+    fn consume_first_impl<const CASED: bool, F>(&mut self, consumer: &mut F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
         if self.queue.len > 1 {
             // Emit the gram spanning the first boundary to the next one, mirroring `flush`.
             let begin = self.queue.pop_front_idx();
             let end = self.queue.front_idx();
-            self.extract_gram(begin, end, &mut consumer);
+            self.extract_gram::<CASED, _>(begin, end, consumer);
         } else if self.content_end_idx == 2 {
             // Only a single bigram remains; emit it like `flush` does.
-            self.extract_gram(2, 2, &mut consumer);
+            self.extract_gram::<CASED, _>(2, 2, consumer);
         }
 
         // The last boundary is a dangling endpoint that never becomes its own gram (just like
@@ -361,6 +492,7 @@ impl QueryGrams {
 mod tests {
     use super::*;
     use crate::collect_sparse_grams_deque;
+    use crate::test_util::Rng64;
     use std::collections::hash_map::DefaultHasher;
     use std::ops::Range;
 
@@ -429,29 +561,6 @@ mod tests {
             }
         }
         false
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct Rng64(u64);
-
-    impl Rng64 {
-        fn new(seed: u64) -> Self {
-            Self(seed)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            // xorshift64*: tiny deterministic RNG for tests.
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-
-        fn gen_range(&mut self, upper: usize) -> usize {
-            (self.next_u64() % upper as u64) as usize
-        }
     }
 
     #[test]
@@ -853,6 +962,313 @@ mod tests {
                     remaining
                 );
             }
+        }
+    }
+
+    // -- Case requirements --
+
+    type Emission = (NGram, u32, Option<u8>, Vec<u8>);
+
+    fn random_query(rng: &mut Rng64, len: usize) -> Vec<(u8, QueryCase)> {
+        // Lowercase letters (a few, so that grams repeat), non-letters next to the letter ranges
+        // and bytes that are not ASCII.
+        const BYTES: &[u8] = b"abckz_09 `{@[\x80\xc3";
+        (0..len)
+            .map(|_| {
+                let case = match rng.gen_range(3) {
+                    0 => QueryCase::Lower,
+                    1 => QueryCase::Upper,
+                    _ => QueryCase::Free,
+                };
+                (BYTES[rng.gen_range(BYTES.len())], case)
+            })
+            .collect()
+    }
+
+    /// The case of the query bytes `start..start + len`, recomputed from scratch.
+    fn naive_query_case(query: &[(u8, QueryCase)], start: usize, len: usize) -> GramCase {
+        let mut case = GramCase::default();
+        for (at, &(byte, requirement)) in query[start..start + len].iter().enumerate() {
+            if byte.is_ascii_lowercase() {
+                case.letters |= 1 << at;
+                case.upper |= u8::from(requirement == QueryCase::Upper) << at;
+                case.lower |= u8::from(requirement == QueryCase::Lower) << at;
+            }
+        }
+        case
+    }
+
+    /// Feeds `query` into a state with case requirements, calling `consume_first` after the bytes
+    /// that `drain` selects, and flushes it when `flush` is set. In lockstep, a state that was fed
+    /// the same bytes through the methods without case requirements must behave identically. Every
+    /// emitted gram's masks are compared with a recomputation from the query bytes it covers.
+    fn check_case_masks(query: &[(u8, QueryCase)], drain: impl Fn(usize) -> usize, flush: bool) {
+        let mut cased = QueryGrams::default();
+        let mut plain = QueryGrams::default();
+        // Positions reported by the state count from the last time it collapsed to its last byte
+        // (or to nothing); `fed` is the number of bytes appended to it since, `total` overall.
+        let (mut fed, mut total) = (0u32, 0usize);
+        let verify =
+            |emitted: Vec<(Emission, GramCase)>, plain: Vec<Emission>, fed: u32, total: usize| {
+                assert_eq!(
+                    emitted.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>(),
+                    plain,
+                    "the case-aware methods must emit the same grams"
+                );
+                for ((gram, end, _, bytes), case) in emitted {
+                    let start = total - (fed - end) as usize - gram.len();
+                    let span: Vec<u8> = query[start..start + gram.len()]
+                        .iter()
+                        .map(|b| b.0)
+                        .collect();
+                    assert_eq!(bytes, span, "gram {gram:?} was not located correctly");
+                    assert_eq!(
+                        case,
+                        naive_query_case(query, start, gram.len()),
+                        "{gram:?} at {start}"
+                    );
+                }
+            };
+
+        for (at, &(byte, requirement)) in query.iter().enumerate() {
+            let (mut emitted, mut expected) = (Vec::new(), Vec::new());
+            cased.append_byte_with_case(byte, requirement, |gram, end, follow, bytes, case| {
+                emitted.push(((gram, end, follow, bytes.to_vec()), case));
+            });
+            plain.append_byte(byte, |gram, end, follow, bytes| {
+                expected.push((gram, end, follow, bytes.to_vec()));
+            });
+            fed += 1;
+            total += 1;
+            verify(emitted, expected, fed, total);
+            assert_eq!(cased.state(), plain.state());
+
+            for _ in 0..drain(at) {
+                let (mut emitted, mut expected) = (Vec::new(), Vec::new());
+                cased.consume_first_with_case(|gram, end, follow, bytes, case| {
+                    emitted.push(((gram, end, follow, bytes.to_vec()), case));
+                });
+                plain.consume_first(|gram, end, follow, bytes| {
+                    expected.push((gram, end, follow, bytes.to_vec()));
+                });
+                verify(emitted, expected, fed, total);
+                assert_eq!(cased.state(), plain.state());
+                // Collapsing to the last byte (or to nothing) rebases the reported positions; an
+                // uncollapsed state always retains at least two bytes.
+                let retained = cased.state().0;
+                if retained <= 1 {
+                    fed = retained;
+                }
+            }
+        }
+        if flush {
+            let (mut emitted, mut expected) = (Vec::new(), Vec::new());
+            cased
+                .clone()
+                .flush_with_case(|gram, end, follow, bytes, case| {
+                    emitted.push(((gram, end, follow, bytes.to_vec()), case));
+                });
+            plain.flush(|gram, end, follow, bytes| {
+                expected.push((gram, end, follow, bytes.to_vec()))
+            });
+            verify(emitted, expected, fed, total);
+        }
+    }
+
+    #[test]
+    fn case_masks_match_a_recomputation_from_the_query() {
+        let mut rng = Rng64::new(0xCA5E_0001);
+        for len in (0..40).chain([100, 300]) {
+            for _ in 0..30 {
+                let query = random_query(&mut rng, len);
+                check_case_masks(&query, |_| 0, true);
+            }
+        }
+    }
+
+    #[test]
+    fn case_masks_match_across_consume_first_and_flush() {
+        let mut rng = Rng64::new(0xCA5E_0002);
+        for len in (0..40).chain([100, 300]) {
+            for round in 0..40 {
+                let query = random_query(&mut rng, len);
+                // `consume_first` after every byte, after some bytes (several times) and never.
+                match round % 3 {
+                    0 => check_case_masks(&query, |_| 1, true),
+                    1 => {
+                        let pattern: Vec<usize> = (0..len).map(|_| rng.gen_range(4)).collect();
+                        check_case_masks(&query, |at| pattern[at], round % 2 == 0)
+                    }
+                    _ => check_case_masks(&query, |at| usize::from(at % 5 == 4) * 8, false),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn case_masks_of_a_known_query() {
+        // `a` free, `b` fixed uppercase, `c` fixed lowercase, `_` is not a letter (and fixed
+        // uppercase, which doesn't matter).
+        let query = [
+            (b'a', QueryCase::Free),
+            (b'b', QueryCase::Upper),
+            (b'c', QueryCase::Lower),
+            (b'_', QueryCase::Upper),
+        ];
+        let mut q = QueryGrams::default();
+        let mut grams = Vec::new();
+        for (byte, case) in query {
+            q.append_byte_with_case(byte, case, |_, _, _, bytes, case| {
+                grams.push((bytes.to_vec(), case))
+            });
+        }
+        q.flush_with_case(|_, _, _, bytes, case| grams.push((bytes.to_vec(), case)));
+        let expected = |bytes: &[u8]| match bytes {
+            b"ab" => (0b11, 0b10, 0b00),
+            b"bc" => (0b11, 0b01, 0b10),
+            b"abc" => (0b111, 0b010, 0b100),
+            b"c_" => (0b01, 0b00, 0b01),
+            b"bc_" => (0b011, 0b001, 0b010),
+            b"abc_" => (0b0111, 0b0010, 0b0100),
+            other => panic!("unexpected gram {other:?}"),
+        };
+        assert!(!grams.is_empty());
+        for (bytes, case) in grams {
+            let (letters, upper, lower) = expected(&bytes);
+            assert_eq!(
+                case,
+                GramCase {
+                    letters,
+                    upper,
+                    lower
+                },
+                "{bytes:?}"
+            );
+        }
+    }
+
+    fn feed(q: &mut QueryGrams, bytes: &[(u8, QueryCase)]) {
+        for &(byte, case) in bytes {
+            q.append_byte_with_case(byte, case, |_, _, _, _, _| {});
+        }
+    }
+
+    fn hash_of(q: &QueryGrams) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        q.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn states_with_different_case_requirements_differ() {
+        let letter = |case| {
+            [
+                (b'a', QueryCase::Free),
+                (b'b', case),
+                (b'c', QueryCase::Free),
+            ]
+        };
+        let state = |bytes: &[(u8, QueryCase)]| {
+            let mut q = QueryGrams::default();
+            feed(&mut q, bytes);
+            q
+        };
+        let (lower, upper, free) = (
+            state(&letter(QueryCase::Lower)),
+            state(&letter(QueryCase::Upper)),
+            state(&letter(QueryCase::Free)),
+        );
+        assert_eq!(lower.state(), upper.state());
+        assert_eq!(lower.state(), free.state());
+        assert!(lower != upper && lower != free && upper != free);
+        assert!(lower == state(&letter(QueryCase::Lower)));
+        assert_eq!(hash_of(&lower), hash_of(&state(&letter(QueryCase::Lower))));
+
+        // The requirement of a byte that is not a letter is irrelevant.
+        let digit = |case| [(b'1', case), (b'2', case)];
+        assert!(state(&digit(QueryCase::Lower)) == state(&digit(QueryCase::Upper)));
+        assert_eq!(
+            hash_of(&state(&digit(QueryCase::Lower))),
+            hash_of(&state(&digit(QueryCase::Upper)))
+        );
+    }
+
+    #[test]
+    fn states_compare_by_the_requirements_of_the_retained_bytes_only() {
+        let mut rng = Rng64::new(0xCA5E_0003);
+        for _ in 0..2000 {
+            let len = 1 + rng.gen_range(6);
+            let suffix = random_query(&mut rng, len);
+            let mut states = Vec::new();
+            for _ in 0..2 {
+                // Different histories, drained to the default state, then the same bytes with
+                // possibly different requirements.
+                let mut q = QueryGrams::default();
+                let len = 1 + rng.gen_range(12);
+                feed(&mut q, &random_query(&mut rng, len));
+                for _ in 0..16 {
+                    q.consume_first(|_, _, _, _| {});
+                }
+                assert!(q == QueryGrams::default());
+                let bytes: Vec<_> = if states.is_empty() {
+                    suffix.clone()
+                } else {
+                    // Same bytes, requirements re-rolled for half of the positions.
+                    let other = random_query(&mut rng, suffix.len());
+                    suffix
+                        .iter()
+                        .zip(other)
+                        .map(|(&(byte, case), (_, other))| {
+                            (byte, if rng.gen_range(2) == 0 { case } else { other })
+                        })
+                        .collect()
+                };
+                feed(&mut q, &bytes);
+                states.push((q, bytes));
+            }
+            let [(a, a_bytes), (b, b_bytes)] = &states[..] else {
+                unreachable!()
+            };
+            assert_eq!(a.state(), b.state());
+            let retained = a.state().0 as usize;
+            let tail = |bytes: &[(u8, QueryCase)]| {
+                naive_query_case(bytes, bytes.len() - retained, retained)
+            };
+            assert_eq!(
+                a == b,
+                tail(a_bytes) == tail(b_bytes),
+                "{a_bytes:?} {b_bytes:?}"
+            );
+            if a == b {
+                assert_eq!(hash_of(a), hash_of(b));
+            }
+        }
+    }
+
+    #[test]
+    fn consume_first_keeps_the_case_of_the_retained_byte() {
+        // A state collapsed to its last byte equals a fresh state holding only that byte with the
+        // same requirement, however the two got there.
+        let word = |case| {
+            [
+                (b'x', QueryCase::Free),
+                (b'y', QueryCase::Free),
+                (b'z', case),
+            ]
+        };
+        for case in [QueryCase::Lower, QueryCase::Upper, QueryCase::Free] {
+            let mut collapsed = QueryGrams::default();
+            feed(&mut collapsed, &word(case));
+            for _ in 0..8 {
+                collapsed.consume_first_with_case(|_, _, _, _, _| {});
+                if collapsed.state().0 <= 1 {
+                    break;
+                }
+            }
+            let mut fresh = QueryGrams::default();
+            feed(&mut fresh, &[(b'z', case)]);
+            assert_eq!(collapsed.state_with_case(), fresh.state_with_case());
+            assert!(collapsed == fresh);
         }
     }
 
