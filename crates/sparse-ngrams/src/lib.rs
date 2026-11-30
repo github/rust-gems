@@ -21,8 +21,14 @@
 //! # Normalization
 //!
 //! The bigram priority model only scores ASCII byte pairs; any byte with the high bit set resolves
-//! to priority `0`. Callers building a case-insensitive index should normalize input first (fold
-//! uppercase to lowercase, map multi-byte UTF-8 to high-bit-set bytes) before extraction.
+//! to priority `0`.
+//!
+//! The plain extraction functions work on whatever bytes they are given. Case-aware indexes use
+//! [`collect_sparse_grams_folded`], which extracts the grams of the *canonicalized* UTF-8 text
+//! (every character of a case-equivalence class replaced by one canonical member, see
+//! [`canonical_char`]) from the original bytes and reports which spelling occurred. The query side
+//! ([`QueryGrams`]) feeds characters (`append_char`) or canonical bytes (`append_byte`) the same
+//! way.
 //!
 //! # Example
 //!
@@ -45,14 +51,18 @@ mod query;
 mod table;
 #[cfg(test)]
 mod test_util;
+mod unicode;
 
 pub use case::{GramCase, GramSpelling, QueryCase};
 pub use ngram::NGram;
 pub use query::QueryGrams;
 pub use table::bigram_priority;
+pub use unicode::canonical_char;
 
-/// Re-export of the index-folding used internally by [`QueryGrams::append_char`], so callers that
-/// buffer already-folded bytes (and feed them via [`QueryGrams::append_byte`]) fold identically.
+/// Re-export of the one-byte-per-character index folding of the `casefold` crate, for callers that
+/// index folded characters instead of UTF-8 bytes. The byte approach of this crate does not use
+/// it: [`QueryGrams::append_char`] feeds the canonical UTF-8 bytes of a character (see
+/// [`canonical_char`]).
 pub use casefold::index_fold_char;
 
 /// Maximum length (in bytes) of a sparse n-gram.
@@ -62,3 +72,7 @@ pub use extract::{
     collect_sparse_grams, collect_sparse_grams_deque, collect_sparse_grams_folded,
     collect_sparse_grams_folded_premix, collect_sparse_grams_scan, max_sparse_grams,
 };
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

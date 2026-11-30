@@ -1,31 +1,61 @@
 //! Case information for sparse n-grams.
 //!
-//! Case-aware indexes extract grams from ASCII-folded text (`A-Z` mapped to `a-z`, every other byte
-//! unchanged) and keep track of which spellings of a gram occur. This module only describes the
+//! Case-aware indexes extract grams from *canonicalized* text (see [`canonical_char`]): ASCII
+//! `A-Z` is mapped to `a-z` and every other character with case partners is replaced by the
+//! shortest, then lowercase member of its case-equivalence class; all other bytes are unchanged.
+//! The index keeps track of which spellings of a gram occur. This module only describes the
 //! spelling of a single gram; how callers group or store that information is up to them.
+//!
+//! The rules for which bytes of a gram carry case information are documented on [`GramSpelling`].
 
-/// How a byte of a query may be spelled.
+use crate::unicode;
+
+/// How a letter of a query may be spelled.
 ///
-/// Only ASCII letters are affected: a [`Lower`](Self::Lower) or [`Upper`](Self::Upper) letter must
-/// appear in exactly that case, a [`Free`](Self::Free) letter matches both spellings (as in `(?i)`
-/// or `[Ll]`). The requirement of a byte that is not an ASCII letter is irrelevant.
+/// A [`Lower`](Self::Lower) letter must appear as the lowercase form of its case-equivalence class,
+/// an [`Upper`](Self::Upper) letter in any other spelling of its class (`Σ`, `ς` for `σ`; `A`;
+/// `\u{212A}` for `k`; see [`GramSpelling`]), a
+/// [`Free`](Self::Free) letter matches every spelling (as in `(?i)` or `[Ll]`). The requirement of
+/// a byte that is not a letter is irrelevant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum QueryCase {
-    /// The letter must be lowercase.
+    /// The letter must be the lowercase form.
     Lower,
-    /// The letter must be uppercase.
+    /// The letter must be spelled in a form other than the lowercase one.
     Upper,
-    /// The letter may be lowercase or uppercase.
+    /// The letter may be spelled in any form.
     #[default]
     Free,
+}
+
+impl QueryCase {
+    /// The requirement that pins a query character to its own spelling: [`Lower`](Self::Lower) if
+    /// `c` is the lowercase form of its class (or has no case), [`Upper`](Self::Upper) otherwise.
+    ///
+    /// ```
+    /// use sparse_ngrams::QueryCase;
+    ///
+    /// assert_eq!(QueryCase::of_char('é'), QueryCase::Lower);
+    /// assert_eq!(QueryCase::of_char('É'), QueryCase::Upper);
+    /// assert_eq!(QueryCase::of_char('7'), QueryCase::Lower);
+    /// ```
+    pub fn of_char(c: char) -> Self {
+        if unicode::char_case(c).not_lower {
+            Self::Upper
+        } else {
+            Self::Lower
+        }
+    }
 }
 
 /// The spelling of one gram, as one bit per byte of the gram: bit `i` describes byte `i` in
 /// reading order (bit 0 is the first byte of the gram).
 ///
 /// This is the *query side* description (see [`QueryGrams`](crate::QueryGrams)). A *letter* is a
-/// byte whose ASCII-folded value is in `a..=z`; every letter is fixed to uppercase, fixed to
-/// lowercase or free (either spelling matches). That is three states per letter, so the masks
+/// byte as defined for [`GramSpelling`] (an ASCII letter
+/// or the lead byte of a complete cased character); every letter is fixed to "upper" (not the
+/// lowercase form), fixed to lowercase or free (any spelling matches). That is three states per
+/// letter, so the masks
 /// can't be reduced further: `upper` and `lower` are disjoint subsets of `letters` and the rest
 /// ([`free`](Self::free)) is free. The spelling of an indexed occurrence has no free letters and
 /// is the smaller [`GramSpelling`].
@@ -33,23 +63,43 @@ pub enum QueryCase {
 pub struct GramCase {
     /// Bytes that are letters.
     pub letters: u8,
-    /// Letters that must be uppercase.
+    /// Letters that must be spelled in a non-lowercase form.
     pub upper: u8,
-    /// Letters that must be lowercase.
+    /// Letters that must be the lowercase form.
     pub lower: u8,
 }
 
 /// The spelling of one *occurrence* of a gram in indexed text, as one bit per byte of the gram
 /// (bit 0 is the first byte).
 ///
-/// An occurrence has exactly one spelling, so `upper` (the *case pattern*: bit `i` set when byte `i`
-/// is an uppercase ASCII letter) and `letters` (bit `i` set when byte `i` folded is a lowercase
-/// letter) determine everything; the lowercase letters are `letters & !upper`.
+/// An occurrence has exactly one spelling, so `upper` and `letters` determine everything; the
+/// lowercase letters are `letters & !upper`.
+///
+/// # Which bytes carry case information
+///
+/// A gram is a sequence of bytes of the canonical text (see
+/// [`canonical_char`](crate::canonical_char)). A *letter* is
+///
+/// * an ASCII letter (`a..=z` in the canonical text), or
+/// * the **lead byte** of a *cased* character (one with case partners) that lies
+///   **completely** inside the gram.
+///
+/// The continuation bytes of a multibyte letter never carry a bit. A character that is cut by the
+/// gram boundary (the gram starts on a continuation byte or ends before the last byte of the
+/// character) cannot be classified from the gram's bytes, so it is uncased: the gram has no letter
+/// bit for it. Both the index and the query side derive the letters from the byte values of the
+/// gram alone, so they always agree. Bytes that do not belong to a valid UTF-8 sequence are never
+/// letters.
+///
+/// Which spelling occurred is the *case pattern* `upper`: bit `i` is set for a letter that is not
+/// the *lowercase form* of its class (so `É`, `K` KELVIN SIGN, `ſ`, `ς`, `Ⱥ` and the titlecase
+/// `ǅ` are "upper"; `é`, `k`, `σ`, `ⱥ` are not). Both spellings of a letter have the same
+/// canonical bytes; the case pattern is what tells them apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct GramSpelling {
     /// Bytes that are letters.
     pub letters: u8,
-    /// Letters that are uppercase.
+    /// Letters that are not spelled as the lowercase form.
     pub upper: u8,
 }
 
@@ -107,6 +157,31 @@ pub(crate) fn letters_of_aligned(aligned: u64) -> u8 {
     let letters = at_least_a & !above_z & !x & (LANES * 0x80);
     // Gathers bit 7 of every lane into one byte: lane `i` ends up in bit `i`.
     ((letters >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+/// The [`GramCase`] of the gram whose `len` bytes are the most significant bytes of `aligned`,
+/// given the requirement bits `upper` and `lower` of its bytes (see [`GramSpelling`] for the
+/// letters). Requirements only count on letters. ASCII-only grams take the branch-free SWAR path:
+/// the requirement windows only ever have bits on ASCII letters there.
+#[inline(always)]
+pub(crate) fn gram_case(aligned: u64, len: usize, upper: u8, lower: u8) -> GramCase {
+    let (letters, keep) = if aligned & 0x8080_8080_8080_8080 == 0 {
+        (letters_of_aligned(aligned), u8::MAX)
+    } else {
+        let letters = letters_of_unicode(aligned, len);
+        (letters, letters)
+    };
+    GramCase {
+        letters,
+        upper: upper & keep,
+        lower: lower & keep,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn letters_of_unicode(aligned: u64, len: usize) -> u8 {
+    unicode::letters_of_bytes(&aligned.to_be_bytes(), len)
 }
 
 /// Pushes one bit onto a window (see [`window_bits`]).

@@ -27,5 +27,9 @@ name = "performance"
 path = "benchmarks/performance.rs"
 harness = false
 
+[build-dependencies]
+# Enumerates the case-equivalence classes for the Unicode canonicalization table.
+casefold = "0.1"
+
 [dev-dependencies]
 criterion = "0.8"

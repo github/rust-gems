@@ -6,12 +6,11 @@
 
 use std::hash::{Hash, Hasher};
 
-use casefold::index_fold_char;
-
 use crate::MAX_SPARSE_GRAM_SIZE;
-use crate::case::{GramCase, QueryCase, is_letter, letters_of_aligned, push_bit, window_bits};
+use crate::case::{GramCase, QueryCase, gram_case, is_letter, push_bit, window_bits};
 use crate::ngram::NGram;
 use crate::table::{bigram_h, bigram_priority_rolling};
+use crate::unicode::{char_case, encode};
 
 /// Bit mask that wraps ring-buffer indices into `[0, MAX_SPARSE_GRAM_SIZE)`.
 const RING_MASK: u32 = MAX_SPARSE_GRAM_SIZE as u32 - 1;
@@ -103,10 +102,13 @@ impl Queue {
 /// `FnMut(NGram, u32, Option<u8>, &[u8])`, called once per emitted gram with:
 ///
 /// * `gram` — the compact [`NGram`] identifier to look up in an index.
-/// * `end` — the position of the character just after the gram in the fed stream.
-/// * `follow` — that following (index-folded) byte, when it has already been fed; `None` at the
+/// * `end` — the position just after the gram in the fed stream, counted in *canonical bytes*
+///   (the bytes this state was fed, after [`append_char`](Self::append_char) replaced every
+///   character by its canonical UTF-8 bytes). It is the offset the plain extraction of the
+///   canonical text reports, not an offset into any original text.
+/// * `follow` — the canonical byte at that position, when it has already been fed; `None` at the
 ///   current stream end.
-/// * `bytes` — the gram's index-folded bytes, in reading order. They are borrowed from a stack
+/// * `bytes` — the gram's canonical bytes, in reading order. They are borrowed from a stack
 ///   buffer that is only valid for the duration of the call, so a consumer that needs to keep them
 ///   must copy them. Nothing is allocated per gram, and a consumer that ignores the argument
 ///   optimizes back to code identical to not reporting the bytes at all.
@@ -208,11 +210,12 @@ impl QueryGrams {
         let aligned = content
             .checked_shl((MAX_SPARSE_GRAM_SIZE as u32 - len) * 8)
             .unwrap_or(0);
-        let case = GramCase {
-            letters: letters_of_aligned(aligned),
-            upper: window(self.upper),
-            lower: window(self.lower),
-        };
+        let case = gram_case(
+            aligned,
+            len as usize,
+            window(self.upper),
+            window(self.lower),
+        );
         (len, content, case)
     }
 
@@ -281,11 +284,9 @@ impl QueryGrams {
             // The gram ends `dist` bytes before the newest one, which is where the bit windows need
             // to be read.
             let window = |bits: u8| window_bits(bits, len, dist as usize);
-            GramCase {
-                letters: letters_of_aligned(aligned),
-                upper: window(self.upper),
-                lower: window(self.lower),
-            }
+            // A requirement only counts on a letter of this gram: the requirement of a multibyte
+            // character sits on its lead byte, which is no letter if the gram cuts the character.
+            gram_case(aligned, len, window(self.upper), window(self.lower))
         } else {
             GramCase::default()
         };
@@ -300,20 +301,71 @@ impl QueryGrams {
 
     /// Appends a single character to the n-gram state.
     ///
-    /// The character is index-folded using the `casefold` crate and may trigger one or more grams.
-    /// See the [type-level docs](Self#consumer-callback) for the consumer arguments.
-    pub fn append_char<F>(&mut self, c: char, consumer: F)
+    /// The character is replaced by the canonical member of its case-equivalence class (see
+    /// [`canonical_char`](crate::canonical_char)) and the UTF-8 bytes of that member are appended
+    /// one by one, so a character that takes `k` bytes triggers the grams of `k` byte steps (each
+    /// possibly none, one or several grams). The canonical bytes are exactly what the index
+    /// extraction ([`collect_sparse_grams_folded`](crate::collect_sparse_grams_folded)) produces
+    /// for any spelling of the character. See the [type-level docs](Self#consumer-callback) for
+    /// the consumer arguments.
+    pub fn append_char<F>(&mut self, c: char, mut consumer: F)
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8]),
     {
-        self.append_byte(index_fold_char(c), consumer);
+        self.append_char_impl::<false, _>(
+            c,
+            QueryCase::Free,
+            &mut |gram, end, follow, bytes, _| consumer(gram, end, follow, bytes),
+        );
     }
 
-    /// Appends a single already index-folded byte to the n-gram state.
+    /// [`append_char`](Self::append_char) together with the case requirement of the query at this
+    /// character, which is how a regex planner feeds a literal (`case` is
+    /// [`QueryCase::of_char`](QueryCase::of_char) for case-sensitive text) or a `(?i)` class
+    /// ([`QueryCase::Free`]).
+    ///
+    /// Additionally passes the consumer the [`GramCase`] of every emitted gram. The requirement
+    /// is placed on the lead byte of the character, which is where the index side reports the
+    /// character's `letters` and `upper` bit (see [`GramSpelling`](crate::GramSpelling)), and only
+    /// takes effect in grams that contain the whole character; a gram that cuts it has no letter
+    /// bit for it, exactly as on the index side. Requirements on characters without case are
+    /// ignored.
+    ///
+    /// The consumer is [`FnMut(NGram, u32, Option<u8>, &[u8], GramCase)`](Self#consumer-callback).
+    pub fn append_char_with_case<F>(&mut self, c: char, case: QueryCase, mut consumer: F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
+        self.append_char_impl::<true, _>(c, case, &mut consumer);
+    }
+
+    #[inline]
+    fn append_char_impl<const CASED: bool, F>(&mut self, c: char, case: QueryCase, consumer: &mut F)
+    where
+        F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
+    {
+        let info = char_case(c);
+        let (bytes, len) = encode(info.canonical as u32);
+        // The requirement sits on the lead byte only; it is a letter if the character is cased.
+        self.append_byte_impl::<CASED, _>(
+            bytes[0],
+            if info.cased { case } else { QueryCase::Free },
+            info.cased,
+            consumer,
+        );
+        for &byte in &bytes[1..len] {
+            self.append_byte_impl::<CASED, _>(byte, QueryCase::Free, false, consumer);
+        }
+    }
+
+    /// Appends a single byte of canonical text to the n-gram state.
     ///
     /// This is the byte-level counterpart of [`append_char`](Self::append_char): the caller has
-    /// already index-folded the character (e.g. buffered it as a byte), so no further folding is
-    /// applied. May trigger one or more grams.
+    /// already canonicalized the text (e.g. with [`canonical_char`](crate::canonical_char)), so
+    /// no further folding is applied: `A` stays `A`, which has no gram counterpart in an index.
+    /// Bytes of a valid multibyte character that are appended one after the other still form that
+    /// character for the letter rules of [`GramCase`], but carry no requirement. May trigger one
+    /// or more grams.
     pub fn append_byte<F>(&mut self, right: u8, mut consumer: F)
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8]),
@@ -321,12 +373,13 @@ impl QueryGrams {
         self.append_byte_impl::<false, _>(
             right,
             QueryCase::Free,
+            false,
             &mut |gram, end, follow, bytes, _| consumer(gram, end, follow, bytes),
         );
     }
 
-    /// Appends a single already index-folded byte together with the case requirement of the query
-    /// at this byte.
+    /// Appends a single canonical byte together with the case requirement of the query at this
+    /// byte.
     ///
     /// Behaves exactly like [`append_byte`](Self::append_byte) (same grams, same positions), and
     /// additionally passes the consumer the [`GramCase`] of every emitted gram: which of its
@@ -336,19 +389,23 @@ impl QueryGrams {
     /// [`consume_first_with_case`](Self::consume_first_with_case)). Mixing this with the methods
     /// without a case argument is allowed; bytes appended by those are free.
     ///
+    /// Only ASCII letters can carry a requirement here; use
+    /// [`append_char_with_case`](Self::append_char_with_case) for non-ASCII characters.
+    ///
     /// The consumer is [`FnMut(NGram, u32, Option<u8>, &[u8], GramCase)`](Self#consumer-callback).
     pub fn append_byte_with_case<F>(&mut self, right: u8, case: QueryCase, mut consumer: F)
     where
         F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
     {
-        self.append_byte_impl::<true, _>(right, case, &mut consumer);
+        self.append_byte_impl::<true, _>(right, case, false, &mut consumer);
     }
 
-    #[inline]
+    #[inline(always)]
     fn append_byte_impl<const CASED: bool, F>(
         &mut self,
         right: u8,
         case: QueryCase,
+        lead_letter: bool,
         consumer: &mut F,
     ) where
         F: FnMut(NGram, u32, Option<u8>, &[u8], GramCase),
@@ -357,7 +414,11 @@ impl QueryGrams {
         self.content_end_idx += 1;
         self.content = (self.content << 8) | right as u64;
         // Without a case requirement (`!CASED`) the byte is free: it sets neither window bit.
-        let letter = if CASED { is_letter(right) } else { 0 };
+        let letter = if CASED {
+            is_letter(right) | u8::from(lead_letter)
+        } else {
+            0
+        };
         self.upper = push_bit(self.upper, letter & u8::from(case == QueryCase::Upper));
         self.lower = push_bit(self.lower, letter & u8::from(case == QueryCase::Lower));
 
@@ -582,7 +643,7 @@ mod tests {
     fn single_bigram_has_no_follow() {
         // A two-character input yields exactly one gram, the trailing bigram, emitted at flush and
         // followed by nothing.
-        let bytes: Vec<u8> = "ab".chars().map(crate::index_fold_char).collect();
+        let bytes: Vec<u8> = "ab".bytes().collect();
         let mut q = QueryGrams::default();
         for &b in &bytes {
             q.append_byte(b, |_gram, _end, _follow, _bytes| {});
@@ -606,7 +667,7 @@ mod tests {
             "lardeee",
             "sssdk",
         ] {
-            let bytes: Vec<u8> = input.chars().map(crate::index_fold_char).collect();
+            let bytes: Vec<u8> = input.bytes().collect();
             let n = bytes.len() as u32;
             let mut q = QueryGrams::default();
             let mut check = |gram: NGram, end: u32, follow: Option<u8>, gram_bytes: &[u8]| {
@@ -988,9 +1049,20 @@ mod tests {
     /// The case of the query bytes `start..start + len`, recomputed from scratch.
     fn naive_query_case(query: &[(u8, QueryCase)], start: usize, len: usize) -> GramCase {
         let mut case = GramCase::default();
+        let span: Vec<u8> = query[start..start + len].iter().map(|b| b.0).collect();
         for (at, &(byte, requirement)) in query[start..start + len].iter().enumerate() {
-            if byte.is_ascii_lowercase() {
+            // Bytes fed one by one carry no requirement unless they are ASCII letters; a byte
+            // that starts a complete cased character of the gram is a letter, too.
+            let ascii_letter = byte.is_ascii_lowercase();
+            let cased_char = std::str::from_utf8(&span[at..span.len().min(at + 4)])
+                .or_else(|e| std::str::from_utf8(&span[at..at + e.valid_up_to()]))
+                .ok()
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| crate::unicode::char_case(c).cased);
+            if ascii_letter || cased_char {
                 case.letters |= 1 << at;
+            }
+            if ascii_letter {
                 case.upper |= u8::from(requirement == QueryCase::Upper) << at;
                 case.lower |= u8::from(requirement == QueryCase::Lower) << at;
             }
@@ -1294,6 +1366,216 @@ mod tests {
                 QueryGrams::default().state(),
                 "consume_first did not converge to the default state for input {input:?}",
             );
+        }
+    }
+
+    // -- Unicode: the byte approach --
+
+    use crate::test_util::{canonicalize, classes, random_unicode_text};
+    use crate::{GramSpelling, collect_sparse_grams_folded};
+    use std::collections::{HashMap, HashSet};
+
+    /// All grams of a query of characters with requirements: `(bytes, end, case)`.
+    fn char_query_grams(query: &[(char, QueryCase)]) -> Vec<(Vec<u8>, u32, GramCase)> {
+        let mut grams = Vec::new();
+        let mut q = QueryGrams::default();
+        for &(c, case) in query {
+            q.append_char_with_case(c, case, |_, end, _, bytes, case| {
+                grams.push((bytes.to_vec(), end, case))
+            });
+        }
+        q.flush_with_case(|_, end, _, bytes, case| grams.push((bytes.to_vec(), end, case)));
+        grams
+    }
+
+    /// The index spellings of every gram of `text`.
+    fn index_of(text: &str) -> HashMap<NGram, HashSet<GramSpelling>> {
+        let mut index: HashMap<NGram, HashSet<GramSpelling>> = HashMap::new();
+        collect_sparse_grams_folded(text.as_bytes(), |gram, _end, case| {
+            index.entry(gram).or_default().insert(case);
+        });
+        index
+    }
+
+    /// Whether an occurrence of a gram with this spelling satisfies the query's requirements.
+    fn satisfies(spelling: GramSpelling, query: GramCase) -> bool {
+        spelling.letters == query.letters
+            && spelling.upper & query.upper == query.upper
+            && spelling.upper & query.lower == 0
+    }
+
+    fn query_matches(index: &HashMap<NGram, HashSet<GramSpelling>>, query: &[(char, QueryCase)]) {
+        for (bytes, _end, case) in char_query_grams(query) {
+            let gram = NGram::from_bytes(&bytes);
+            let spellings = index
+                .get(&gram)
+                .unwrap_or_else(|| panic!("gram {bytes:x?} of {query:?} is not indexed"));
+            assert!(
+                spellings.iter().any(|&s| satisfies(s, case)),
+                "{bytes:x?} of {query:?}: {case:?} matches none of {spellings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_char_feeds_the_canonical_bytes() {
+        for (c, canonical) in [
+            ('a', "a"),
+            ('A', "a"),
+            ('é', "é"),
+            ('É', "é"),
+            ('\u{212A}', "k"),
+            ('ẞ', "ß"),
+            ('Ⱥ', "Ⱥ"),
+            ('ⱥ', "Ⱥ"),
+            ('中', "中"),
+            ('İ', "İ"),
+        ] {
+            let mut fed = Vec::new();
+            let mut q = QueryGrams::default();
+            for c in ['x', c, 'y'] {
+                q.append_char(c, |_, _, _, bytes| fed.push(bytes.to_vec()));
+            }
+            q.flush(|_, _, _, bytes| fed.push(bytes.to_vec()));
+            let expected = format!("x{canonical}y");
+            let mut reference = Vec::new();
+            let mut r = QueryGrams::default();
+            for &b in expected.as_bytes() {
+                r.append_byte(b, |_, _, _, bytes| reference.push(bytes.to_vec()));
+            }
+            r.flush(|_, _, _, bytes| reference.push(bytes.to_vec()));
+            assert_eq!(fed, reference, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn char_requirements_sit_on_the_lead_byte_of_complete_characters() {
+        let grams = char_query_grams(&[
+            ('a', QueryCase::Free),
+            ('É', QueryCase::Upper),
+            ('b', QueryCase::Lower),
+            ('Σ', QueryCase::Free),
+        ]);
+        let case_of = |bytes: &[u8]| {
+            grams
+                .iter()
+                .find(|g| g.0 == bytes)
+                .unwrap_or_else(|| panic!("no gram {bytes:x?} in {grams:x?}"))
+                .2
+        };
+        let case = |letters, upper, lower| GramCase {
+            letters,
+            upper,
+            lower,
+        };
+        // `É` = `é` = C3 A9: letter and requirement on the lead byte (`a` is a free letter).
+        assert_eq!(case_of(&[b'a', 0xC3, 0xA9]), case(0b011, 0b010, 0));
+        assert_eq!(case_of(&[0xC3, 0xA9, b'b']), case(0b101, 0b001, 0b100));
+        // Starts on the continuation byte of `é` and ends on the lead byte of `σ`: both
+        // characters are cut and have no bit, only the `b` between them is a letter.
+        assert_eq!(case_of(&[0xA9, b'b', 0xCF]), case(0b010, 0, 0b010));
+        // `σ` = CF 83 is free: a letter without a requirement.
+        assert_eq!(case_of(&[b'b', 0xCF, 0x83]), case(0b011, 0, 0b001));
+    }
+
+    #[test]
+    fn queries_match_the_index_of_the_text_they_were_taken_from() {
+        let mut rng = Rng64::new(0xA11CE);
+        let classes = classes();
+        let class_of: HashMap<char, &Vec<char>> = classes
+            .iter()
+            .flat_map(|class| class.iter().map(move |&c| (c, class)))
+            .collect();
+        for round in 0..400 {
+            let chars: Vec<char> = String::from_utf8(random_unicode_text(&mut rng, 60, 0))
+                .unwrap()
+                .chars()
+                .collect();
+            let text: String = chars.iter().collect();
+            // The same text, every character spelled as a random member of its class.
+            let respelled: Vec<char> = chars
+                .iter()
+                .map(|c| match class_of.get(c) {
+                    Some(class) => class[rng.gen_range(class.len())],
+                    None => *c,
+                })
+                .collect();
+            let respelled_text: String = respelled.iter().collect();
+            assert_eq!(
+                canonicalize(text.as_bytes()).bytes,
+                canonicalize(respelled_text.as_bytes()).bytes
+            );
+
+            let (index, respelled_index) = (index_of(&text), index_of(&respelled_text));
+            for _ in 0..10 {
+                let start = rng.gen_range(chars.len() - 1);
+                let end = start + 2 + rng.gen_range(10.min(chars.len() - start - 1));
+                let range = start..end.min(chars.len());
+                // Exactly the spelling of the text, or a random mix of exact and free letters.
+                let exact: Vec<_> = chars[range.clone()]
+                    .iter()
+                    .map(|&c| (c, QueryCase::of_char(c)))
+                    .collect();
+                query_matches(&index, &exact);
+                let mixed: Vec<_> = exact
+                    .iter()
+                    .map(|&(c, case)| (c, [case, QueryCase::Free][rng.gen_range(2)]))
+                    .collect();
+                query_matches(&index, &mixed);
+                // Free letters accept every spelling.
+                let free: Vec<_> = respelled[range.clone()]
+                    .iter()
+                    .map(|&c| (c, QueryCase::Free))
+                    .collect();
+                query_matches(&index, &free);
+                query_matches(&respelled_index, &free);
+                // The spelling of the respelled text is found in its own index.
+                let respelled_exact: Vec<_> = respelled[range]
+                    .iter()
+                    .map(|&c| (c, QueryCase::of_char(c)))
+                    .collect();
+                query_matches(&respelled_index, &respelled_exact);
+            }
+            let _ = round;
+        }
+    }
+
+    #[test]
+    fn exact_queries_reject_the_other_spelling() {
+        let satisfied = |text: &str, query: &[(char, QueryCase)]| {
+            let index = index_of(text);
+            char_query_grams(query).iter().all(|(bytes, _, case)| {
+                index
+                    .get(&NGram::from_bytes(bytes))
+                    .is_some_and(|spellings| spellings.iter().any(|&s| satisfies(s, *case)))
+            })
+        };
+        for (lower, upper) in [
+            ("é", "É"),
+            ("σ", "Σ"),
+            ("д", "Д"),
+            ("k", "\u{212A}"),
+            ("ß", "ẞ"),
+        ] {
+            let (l, u) = (lower.chars().next().unwrap(), upper.chars().next().unwrap());
+            for (text, query_char, matches) in [
+                (lower, l, true),
+                (upper, u, true),
+                (upper, l, false),
+                (lower, u, false),
+            ] {
+                let query = [(query_char, QueryCase::of_char(query_char))];
+                // A single character has the one bigram of its bytes, or (for the 1 byte `k`)
+                // none; pad with a neighbour so there always is one.
+                let text = format!("x{text}");
+                let query = [('x', QueryCase::Free), query[0]];
+                assert_eq!(satisfied(&text, &query), matches, "{text:?} {query:?}");
+            }
+            // Free accepts both.
+            for text in [lower, upper] {
+                let query = [('x', QueryCase::Free), (l, QueryCase::Free)];
+                assert!(satisfied(&format!("x{text}"), &query));
+            }
         }
     }
 }
