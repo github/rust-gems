@@ -153,8 +153,10 @@ pub fn collect_sparse_grams_deque(content: &[u8], mut emit: impl FnMut(NGram, u3
 /// Calls `emit(gram, idx, case)` for exactly the grams, in exactly the order and with exactly the
 /// `gram` and `idx` that `collect_sparse_grams_deque(&content.to_ascii_lowercase(), ..)` produces;
 /// `case` describes the spelling of this occurrence in `content` (see [`GramSpelling`]: `upper` is
-/// the case pattern). Only ASCII `A-Z` is folded, all
-/// other bytes (including non-ASCII ones) are taken as they are.
+/// the case pattern). Only ASCII `A-Z` is folded and tracked: all
+/// other bytes (including the UTF-8 bytes of non-ASCII letters such as `É`/`é`) are taken as they are,
+/// so such letters keep their spelling in the gram and have no case information; a caller that
+/// wants them case-insensitive must fold them beforehand or look up every spelling at query time.
 ///
 /// This is a single pass: the bytes are folded on the fly and the case masks of every gram come
 /// from two rolling bit windows, so no lowercased copy of `content` is needed and the grams don't
