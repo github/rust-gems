@@ -4,7 +4,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use sparse_ngrams::{
     GramSpelling, NGram, QueryCase, QueryGrams, collect_sparse_grams_deque,
     collect_sparse_grams_folded, collect_sparse_grams_folded_premix, collect_sparse_grams_scan,
-    max_sparse_grams,
+    index_fold_bytes, max_sparse_grams,
 };
 
 fn bench_collect(c: &mut Criterion) {
@@ -19,6 +19,12 @@ fn bench_collect(c: &mut Criterion) {
         (
             "large_15KB",
             include_bytes!("fixtures/sample_code.txt").to_vec(),
+        ),
+        (
+            "multilingual_16KB",
+            include_str!("fixtures/sample_multilingual.txt")
+                .repeat(12)
+                .into_bytes(),
         ),
     ];
 
@@ -49,11 +55,27 @@ fn bench_collect(c: &mut Criterion) {
                 w
             })
         });
-        // The same extraction on the original (not lowercased) bytes, with the case of every gram.
+        // Folding into a copy first, then the plain extraction (no case information).
+        group.bench_with_input(
+            BenchmarkId::new("fold_then_deque", name),
+            input,
+            |b, input| {
+                b.iter(|| {
+                    let mut w = 0usize;
+                    let folded = index_fold_bytes(black_box(input));
+                    collect_sparse_grams_deque(&folded, |gram, _idx| {
+                        buf[w] = gram;
+                        w += 1;
+                    });
+                    w
+                })
+            },
+        );
+        // The same extraction on the original (not folded) bytes, with the case of every gram.
         group.bench_with_input(BenchmarkId::new("folded", name), input, |b, input| {
             b.iter(|| {
                 let mut w = 0usize;
-                collect_sparse_grams_folded(black_box(input), |gram, _idx, case| {
+                collect_sparse_grams_folded(black_box(input), |gram, _idx, _end_byte, case| {
                     buf[w] = gram;
                     cases[w] = case;
                     w += 1;
@@ -67,11 +89,14 @@ fn bench_collect(c: &mut Criterion) {
             |b, input| {
                 b.iter(|| {
                     let mut w = 0usize;
-                    collect_sparse_grams_folded_premix(black_box(input), |key, _idx, case| {
-                        keys[w] = key;
-                        cases[w] = case;
-                        w += 1;
-                    });
+                    collect_sparse_grams_folded_premix(
+                        black_box(input),
+                        |key, _idx, _end_byte, case| {
+                            keys[w] = key;
+                            cases[w] = case;
+                            w += 1;
+                        },
+                    );
                     w
                 })
             },
