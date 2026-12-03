@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update `parking_lot` from 0.12 to 0.13.
+
 ## [0.1.1](https://github.com/github/rust-gems/compare/24cec2c...commutative_hasher-v0.1.1) - 2026-11-30
 
 ### Other
