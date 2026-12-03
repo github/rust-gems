@@ -16,6 +16,6 @@ test = false
 [dependencies]
 casefold = { path = ".." }
 criterion = "0.8"
-foldhash = "0.1"
+foldhash = "0.2"
 rand = "0.10"
 simd-normalizer = "0.1"
