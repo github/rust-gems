@@ -1,6 +1,9 @@
 //! Core sparse n-gram extraction algorithm.
 
 use crate::MAX_SPARSE_GRAM_SIZE;
+use crate::case::{
+    GramSpelling, char_info, decode_char, fold_ascii, is_letter, is_upper, push_bit, window_bits,
+};
 use crate::ngram::NGram;
 use crate::table::{bigram_h, bigram_priority_rolling};
 
@@ -146,6 +149,163 @@ pub fn collect_sparse_grams_deque(content: &[u8], mut emit: impl FnMut(NGram, u3
     }
 }
 
+/// Like [`collect_sparse_grams_deque`] applied to the index-folded `content`, but reads the original
+/// text and reports the spelling of every gram.
+///
+/// `content` is folded to one byte per character as described by [`index_fold_bytes`](crate::index_fold_bytes) (ASCII
+/// lowercased, other characters by [`index_fold_char`](crate::index_fold_char), bytes that are not
+/// valid UTF-8 are caseless characters of their own) and the grams are taken over that folded
+/// stream: `emit(gram, end, end_byte, spelling)` is called for exactly the grams, in exactly the
+/// order and with exactly the `gram` and `end` that
+/// `collect_sparse_grams_deque(&index_fold_bytes(content), ..)` produces. A gram has at most
+/// [`MAX_SPARSE_GRAM_SIZE`] characters and never cuts one. For a `&str` pass `s.as_bytes()`.
+///
+/// * `end` is the position just after the gram in the *folded stream*, i.e. counted in characters.
+/// * `end_byte` is the offset in `content` just after the last character of the gram.
+/// * `spelling` describes this occurrence (see [`GramSpelling`]): one bit per character of the gram,
+///   `upper` is the case pattern.
+///
+/// For ASCII text this is the plain ASCII-lowercased extraction (`end == end_byte`). It is a
+/// single pass: the text is folded on the fly and the case masks of every gram come from rolling
+/// bit windows, so no folded copy of `content` is needed and the grams don't have to be re-scanned
+/// for their case.
+///
+/// ```
+/// use sparse_ngrams::{collect_sparse_grams_folded, GramSpelling, NGram};
+///
+/// let mut grams = Vec::new();
+/// collect_sparse_grams_folded("aBé".as_bytes(), |gram: NGram, end, end_byte, case: GramSpelling| {
+///     grams.push((gram, end, end_byte, case.upper));
+/// });
+/// assert_eq!(grams[0], (NGram::from_bytes(b"ab"), 2, 2, 0b10));
+/// assert_eq!(grams[1], (NGram::from_bytes(&[b'b', 0xE9]), 3, 4, 0b01));
+/// ```
+pub fn collect_sparse_grams_folded(
+    content: &[u8],
+    mut emit: impl FnMut(NGram, u32, u32, GramSpelling),
+) {
+    folded_core(content, |key, end, end_byte, case| {
+        emit(NGram::from_premix_key(key), end, end_byte, case)
+    });
+}
+
+/// [`collect_sparse_grams_folded`] that reports every gram as its *premix key* instead of an
+/// [`NGram`]: `emit(key, end, end_byte, spelling)` with `key` such that
+/// [`NGram::from_premix_key(key)`](NGram::from_premix_key) is the gram.
+///
+/// Two grams have the same premix key exactly when they are equal, so a caller that
+/// deduplicates grams (for example with a hash set before sorting, since typical text repeats most
+/// of its grams) can do so on the keys and only turn the distinct ones into [`NGram`]s, skipping
+/// the final mix for all repeated occurrences. Everything else is as in
+/// [`collect_sparse_grams_folded`].
+pub fn collect_sparse_grams_folded_premix(
+    content: &[u8],
+    emit: impl FnMut(u32, u32, u32, GramSpelling),
+) {
+    folded_core(content, emit);
+}
+
+/// The next character of `content` at `pos`: `(folded byte, letter, upper, byte length)`.
+#[inline(always)]
+fn next_char(content: &[u8], pos: usize) -> (u8, u8, u8, usize) {
+    let byte = content[pos];
+    if byte < 0x80 {
+        let folded = fold_ascii(byte);
+        (folded, is_letter(folded), is_upper(byte), 1)
+    } else {
+        next_non_ascii_char(content, pos)
+    }
+}
+
+#[inline(never)]
+fn next_non_ascii_char(content: &[u8], pos: usize) -> (u8, u8, u8, usize) {
+    match decode_char(content, pos) {
+        Some((c, len)) => {
+            let (folded, letter, upper) = char_info(c);
+            (folded, u8::from(letter), u8::from(upper), len)
+        }
+        // Not a valid character: one caseless character of its own.
+        None => (0x80 | content[pos], 0, 0, 1),
+    }
+}
+
+/// The extraction behind [`collect_sparse_grams_folded`]; `emit` receives the premix key of the
+/// gram (see `NGram::premix_key_from_window`).
+#[inline(always)]
+fn folded_core(content: &[u8], mut emit: impl FnMut(u32, u32, u32, GramSpelling)) {
+    if content.is_empty() {
+        return;
+    }
+    const MASK: usize = MAX_SPARSE_GRAM_SIZE - 1;
+    const EMPTY: u32 = 0u32.wrapping_sub(MAX_SPARSE_GRAM_SIZE as u32);
+    let mut idx_buf = [EMPTY; MAX_SPARSE_GRAM_SIZE];
+    let mut val_buf = [0u32; MAX_SPARSE_GRAM_SIZE];
+    let mut tail = 0usize;
+
+    let (first, letter, upper_bit, mut pos) = next_char(content, 0);
+    let mut window = first as u64;
+    let mut upper = push_bit(0, upper_bit);
+    let mut letters = push_bit(0, letter);
+    let mut h = bigram_h(first);
+
+    // Spelling of the `len` newest characters: the bit windows hold the newest character in bit 7,
+    // so the gram's first character lands in bit 0.
+    let case_of = |upper: u8, letters: u8, len: usize| {
+        let upper = window_bits(upper, len, 0);
+        let letters = window_bits(letters, len, 0);
+        GramSpelling { letters, upper }
+    };
+
+    // `idx` is the index of the current character in the folded stream.
+    let mut idx = 0u32;
+    while pos < content.len() {
+        idx += 1;
+        let (folded, letter, upper_bit, len) = next_char(content, pos);
+        pos += len;
+        let end_byte = pos as u32;
+        window = (window << 8) | folded as u64;
+        upper = push_bit(upper, upper_bit);
+        letters = push_bit(letters, letter);
+        let (value, h_b) = bigram_priority_rolling((window >> 8) as u8, folded, h);
+        h = h_b;
+
+        emit(
+            NGram::premix_key_from_window(window << ((MAX_SPARSE_GRAM_SIZE - 2) * 8), 2),
+            idx + 1,
+            end_byte,
+            case_of(upper, letters, 2),
+        );
+
+        let mut t = tail;
+        loop {
+            let slot = t.wrapping_sub(1) & MASK;
+            let begin = idx_buf[slot];
+            if idx.wrapping_sub(begin) + 1 >= MAX_SPARSE_GRAM_SIZE as u32 {
+                break;
+            }
+            let len = (idx.wrapping_sub(begin) + 2) as usize;
+            emit(
+                NGram::premix_key_from_window(window << ((MAX_SPARSE_GRAM_SIZE - len) * 8), len),
+                idx + 1,
+                end_byte,
+                case_of(upper, letters, len),
+            );
+            let bval = val_buf[slot];
+            if bval < value {
+                break;
+            }
+            t -= 1;
+            if bval == value {
+                break;
+            }
+        }
+
+        idx_buf[t & MASK] = idx;
+        val_buf[t & MASK] = value;
+        tail = t + 1;
+    }
+}
+
 /// Queue-free scan-based extraction. Calls `emit` once for every sparse n-gram, in the same order
 /// as [`collect_sparse_grams_deque`], as `(gram, idx)` where `idx` is the position of the character
 /// just after `gram` in `content`.
@@ -198,6 +358,7 @@ pub fn collect_sparse_grams_scan(content: &[u8], mut emit: impl FnMut(NGram, u32
 mod tests {
     use super::*;
     use crate::table::bigram_priority;
+    use crate::test_util::Rng64;
     use std::collections::HashSet;
 
     fn collect_to_vec(run: impl FnOnce(&mut dyn FnMut(NGram, u32))) -> Vec<NGram> {
@@ -348,6 +509,322 @@ mod tests {
             collect_to_vec(|emit| collect_sparse_grams_deque(input, emit)),
             collect_to_vec(|emit| collect_sparse_grams_scan(input, emit)),
         );
+    }
+
+    // -- Folded extraction --
+
+    /// One character of the original text: `(folded byte, letter, upper, end offset in bytes)`,
+    /// decoded the naive way (the longest valid UTF-8 prefix, else a lone invalid byte).
+    fn naive_chars(original: &[u8]) -> Vec<(u8, bool, bool, usize)> {
+        let mut chars = Vec::new();
+        let mut pos = 0;
+        while pos < original.len() {
+            let window = &original[pos..(pos + 4).min(original.len())];
+            let valid = match std::str::from_utf8(window) {
+                Ok(valid) => valid,
+                Err(error) => std::str::from_utf8(&window[..error.valid_up_to()]).unwrap(),
+            };
+            if let Some(c) = valid.chars().next() {
+                pos += c.len_utf8();
+                let upper = casefold::simple_fold_char(c) != c;
+                chars.push((casefold::index_fold_char(c), crate::is_cased(c), upper, pos));
+            } else {
+                chars.push((0x80 | original[pos], false, false, pos + 1));
+                pos += 1;
+            }
+        }
+        chars
+    }
+
+    type Folded = Vec<(NGram, u32, u32, GramSpelling)>;
+
+    /// Fold a copy, extract with the plain algorithm and recompute the case of every gram's span.
+    fn folded_reference(original: &[u8]) -> Folded {
+        let chars = naive_chars(original);
+        let folded: Vec<u8> = chars.iter().map(|c| c.0).collect();
+        assert_eq!(folded, crate::index_fold_bytes(original));
+        let mut grams = Vec::new();
+        collect_sparse_grams_deque(&folded, |gram, end| {
+            let span = &chars[end as usize - gram.len()..end as usize];
+            let mut case = GramSpelling::default();
+            for (at, &(_, letter, upper, _)) in span.iter().enumerate() {
+                case.letters |= u8::from(letter) << at;
+                case.upper |= u8::from(upper) << at;
+            }
+            grams.push((gram, end, span[span.len() - 1].3 as u32, case));
+        });
+        grams
+    }
+
+    fn folded_grams(original: &[u8]) -> Folded {
+        let mut grams = Vec::new();
+        collect_sparse_grams_folded(original, |gram, end, end_byte, case| {
+            grams.push((gram, end, end_byte, case))
+        });
+        grams
+    }
+
+    /// Pieces of random text: ASCII of both cases and the bytes next to the letter ranges, letters
+    /// with case of several scripts (also outside the BMP), characters whose fold is special,
+    /// caseless characters and invalid or truncated UTF-8.
+    const PIECES: &[&[u8]] = &[
+        b"a",
+        b"A",
+        b"b",
+        b"B",
+        b"k",
+        b"K",
+        b"z",
+        b"Z",
+        b"@",
+        b"[",
+        b"`",
+        b"{",
+        b"_",
+        b" ",
+        b"1",
+        "é".as_bytes(),
+        "É".as_bytes(),
+        "Σ".as_bytes(),
+        "σ".as_bytes(),
+        "ς".as_bytes(),
+        "Д".as_bytes(),
+        "д".as_bytes(),
+        "\u{400}".as_bytes(),
+        "\u{450}".as_bytes(),
+        "Ա".as_bytes(),
+        "ա".as_bytes(),
+        "ǅ".as_bytes(),
+        "ß".as_bytes(),
+        "ẞ".as_bytes(),
+        "İ".as_bytes(),
+        "ı".as_bytes(),
+        "\u{212A}".as_bytes(),
+        "中".as_bytes(),
+        "😀".as_bytes(),
+        "\u{10400}".as_bytes(),
+        "\u{10428}".as_bytes(),
+        b"\x80",
+        b"\xFF",
+        b"\xC0\xAF",
+        b"\xE2\x82",
+        b"\xC3",
+        b"\xF0\x9F",
+        b"\xED\xA0\x80",
+    ];
+
+    fn random_text(rng: &mut Rng64, pieces: usize, valid_only: bool) -> Vec<u8> {
+        let mut text = Vec::new();
+        while text.len() < pieces {
+            let piece = PIECES[rng.gen_range(PIECES.len())];
+            if !valid_only || std::str::from_utf8(piece).is_ok() {
+                text.extend_from_slice(piece);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn test_folded_equals_deque_on_folded_input_with_recomputed_case() {
+        let mut rng = Rng64::new(0x1234_5678);
+        for len in (0..40).chain([100, 257, 1000, 4096]) {
+            for round in 0..16 {
+                let text = random_text(&mut rng, len, round % 2 == 0);
+                assert_eq!(folded_grams(&text), folded_reference(&text), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_folded_on_ascii_is_the_lowercased_extraction() {
+        let mut rng = Rng64::new(0xA5C1);
+        for len in (0..40).chain([100, 257, 1000, 4096]) {
+            const ALPHABET: &[u8] = b"aAbBzZkKmM09_ -{}();\n\t=*\"'#<>@[`{";
+            let text: Vec<u8> = (0..len)
+                .map(|_| ALPHABET[rng.gen_range(ALPHABET.len())])
+                .collect();
+            let mut expected = Vec::new();
+            collect_sparse_grams_deque(&text.to_ascii_lowercase(), |gram, end| {
+                expected.push((gram, end, end))
+            });
+            let actual: Vec<_> = folded_grams(&text)
+                .into_iter()
+                .map(|(gram, end, end_byte, _)| (gram, end, end_byte))
+                .collect();
+            assert_eq!(actual, expected, "{text:?}");
+            assert_eq!(folded_grams(&text), folded_reference(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_folded_on_arbitrary_bytes() {
+        let mut rng = Rng64::new(0xBEEF);
+        for len in [2, 3, 7, 8, 9, 64, 500] {
+            let text: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+            assert_eq!(folded_grams(&text), folded_reference(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_folded_on_source_code() {
+        // The source contains non-ASCII characters (`É`, `é`, ...) in comments and strings.
+        let input = include_bytes!("extract.rs");
+        assert_eq!(folded_grams(input), folded_reference(input));
+        let upper: Vec<u8> = String::from_utf8_lossy(input).to_uppercase().into_bytes();
+        assert_eq!(folded_grams(&upper), folded_reference(&upper));
+    }
+
+    #[test]
+    fn test_folded_reports_the_case_pattern_and_letters() {
+        let grams = folded_grams(b"aBc_D");
+        let (gram, end, end_byte, case) = grams[0];
+        assert_eq!((gram, end, end_byte), (NGram::from_bytes(b"ab"), 2, 2));
+        assert_eq!(
+            case,
+            GramSpelling {
+                letters: 0b11,
+                upper: 0b10
+            }
+        );
+        // `_` is not a letter, `D` is an uppercase letter in position 1.
+        let (gram, _, _, case) = grams.iter().rev().find(|g| g.0.len() == 2).unwrap();
+        assert_eq!(*gram, NGram::from_bytes(b"_d"));
+        assert_eq!((case.letters, case.upper), (0b10, 0b10));
+    }
+
+    #[test]
+    fn test_folded_merges_spellings_and_reports_their_case() {
+        // Same keys and ends for every spelling, the masks tell them apart.
+        for (lower, upper) in [
+            ("xéx", "xÉx"),
+            ("xσx", "xΣx"),
+            ("xдx", "xДx"),
+            ("xßx", "xẞx"),
+        ] {
+            let (lower, upper) = (
+                folded_grams(lower.as_bytes()),
+                folded_grams(upper.as_bytes()),
+            );
+            let keys = |grams: &Folded| grams.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>();
+            assert_eq!(keys(&lower), keys(&upper), "{lower:?}");
+            // `x?` is the first bigram: the middle character is bit 1.
+            assert_eq!(
+                lower[0].3,
+                GramSpelling {
+                    letters: 0b11,
+                    upper: 0b00
+                }
+            );
+            assert_eq!(
+                upper[0].3,
+                GramSpelling {
+                    letters: 0b11,
+                    upper: 0b10
+                }
+            );
+            // Every gram that contains the letter reports it, with the same position of the bit.
+            assert!(lower.iter().all(|g| g.3.upper == 0));
+            assert!(upper.iter().all(|g| g.3.upper != 0 || g.3.letters == 0b01));
+        }
+        // The final sigma is an uppercase form of sigma, the Kelvin sign is an uppercase letter
+        // with a key that differs from `k`, `İ` has no case.
+        assert_eq!(
+            folded_grams("xς".as_bytes())[0].3,
+            GramSpelling {
+                letters: 0b11,
+                upper: 0b10
+            }
+        );
+        let kelvin = folded_grams("x\u{212A}".as_bytes());
+        assert_eq!(
+            kelvin[0].3,
+            GramSpelling {
+                letters: 0b11,
+                upper: 0b10
+            }
+        );
+        assert_ne!(kelvin[0].0, folded_grams(b"xk")[0].0);
+        assert_eq!(
+            folded_grams("xİ".as_bytes())[0].3,
+            GramSpelling {
+                letters: 0b01,
+                upper: 0
+            }
+        );
+    }
+
+    #[test]
+    fn test_folded_reports_character_and_byte_ends() {
+        // a(1) é(2) 中(3) 😀(4) b(1): characters end at 1..=5, bytes at 1, 3, 6, 10, 11.
+        let grams = folded_grams("aé中😀b".as_bytes());
+        let ends: Vec<_> = grams
+            .iter()
+            .filter(|g| g.0.len() == 2)
+            .map(|g| (g.1, g.2))
+            .collect();
+        assert_eq!(ends, [(2, 3), (3, 6), (4, 10), (5, 11)]);
+    }
+
+    #[test]
+    fn test_folded_treats_invalid_bytes_as_caseless_characters() {
+        // `A`, a stray continuation byte, a truncated sequence and `é`: five characters.
+        let text = b"A\x80\xE2\x82\xC3\xA9";
+        let grams = folded_grams(text);
+        assert_eq!(folded_grams(text), folded_reference(text));
+        assert_eq!(grams[0].0, NGram::from_bytes(&[b'a', 0x80]));
+        assert_eq!(
+            grams[0].3,
+            GramSpelling {
+                letters: 0b01,
+                upper: 0b01
+            }
+        );
+        let last = grams.iter().rev().find(|g| g.0.len() == 2).unwrap();
+        assert_eq!((last.1, last.2), (5, 6));
+        assert_eq!(
+            last.3,
+            GramSpelling {
+                letters: 0b10,
+                upper: 0
+            }
+        );
+        // Invalid bytes are never letters, whatever they look like.
+        assert!(
+            folded_grams(b"\xFF\xFE\xC0\xC1")
+                .iter()
+                .all(|g| g.3.letters == 0)
+        );
+    }
+
+    #[test]
+    fn test_folded_premix_keys_are_the_grams_before_the_final_mix() {
+        let mut rng = Rng64::new(0x9E37);
+        let text = random_text(&mut rng, 3000, false);
+        let mut premix = Vec::new();
+        collect_sparse_grams_folded_premix(&text, |key, end, end_byte, case| {
+            premix.push((key, end, end_byte, case))
+        });
+        let expected = folded_grams(&text);
+        assert_eq!(premix.len(), expected.len());
+        let mut keys = std::collections::HashMap::new();
+        for ((key, end, end_byte, case), (gram, e_end, e_end_byte, e_case)) in
+            premix.into_iter().zip(expected)
+        {
+            assert_eq!(NGram::from_premix_key(key), gram);
+            assert_eq!((end, end_byte, case), (e_end, e_end_byte, e_case));
+            // Equal premix keys are equal grams and vice versa.
+            assert_eq!(*keys.entry(key).or_insert(gram), gram);
+        }
+        let distinct_grams: HashSet<_> = keys.values().collect();
+        assert_eq!(distinct_grams.len(), keys.len());
+    }
+
+    #[test]
+    fn test_folded_short_inputs_are_empty() {
+        assert!(folded_grams(b"").is_empty());
+        assert!(folded_grams(b"A").is_empty());
+        assert!(folded_grams("É".as_bytes()).is_empty());
+        assert_eq!(folded_grams("éa".as_bytes()).len(), 1);
     }
 
     // -- Brute-force equivalence --
