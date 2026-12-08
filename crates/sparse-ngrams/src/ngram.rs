@@ -117,6 +117,14 @@ impl NGram {
             Self::LEN_BIAS,
             MAX_SPARSE_GRAM_SIZE,
         );
+        Self(mix27(Self::premix_key_from_window(value, len)))
+    }
+
+    /// The structured (length + payload) value of [`from_window`](Self::from_window) before the
+    /// final [`mix27`]. It is injective on `(len, bytes)` for `len <= 3` and hashes longer grams
+    /// like `from_window` does.
+    #[inline]
+    pub(crate) fn premix_key_from_window(value: u64, len: usize) -> u32 {
         // 24-bit payload: short grams are packed losslessly, longer ones hashed.
         let payload = if len <= 3 {
             // The bytes sit in the top `len` bytes, most-significant byte first; shifting them down
@@ -128,7 +136,23 @@ impl NGram {
             let product = value.swap_bytes().wrapping_mul(MULTIPLICATIVE_HASH);
             (product >> (u64::BITS - Self::PAYLOAD_BITS)) as u32
         };
-        Self::pack(len, payload)
+        ((len as u32 - Self::LEN_BIAS) << Self::PAYLOAD_BITS) | payload
+    }
+
+    /// Builds an `NGram` from its premix key, as reported by
+    /// [`collect_sparse_grams_folded_premix`](crate::collect_sparse_grams_folded_premix).
+    ///
+    /// The premix key is the gram's structured length and payload value before the final bijective
+    /// mix that [`as_u32`](Self::as_u32) exposes, so two grams have the same premix key exactly
+    /// when they are equal. A caller that deduplicates grams can therefore compare premix keys and
+    /// only mix the distinct ones. Only keys obtained from the extraction are meaningful.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if `key` has any of its top 5 bits set.
+    #[inline]
+    pub fn from_premix_key(key: u32) -> Self {
+        Self(mix27(key))
     }
 
     /// Packs a length and payload into the structured value, then stores it *mixed* (via [`mix27`])

@@ -93,6 +93,29 @@ automaton state (e.g. cloned across branches while traversing a trie). Callers t
 already-folded bytes can feed them with `append_byte` (using the re-exported `index_fold_char` to
 fold identically), and `consume_first` drains a single leading gram to shrink retained state.
 
+### Case-aware indexes
+
+A case-aware index extracts grams from the *index-folded* text (one byte per character, as produced
+by `index_fold_char`: ASCII lowercased, other characters folded to `0x80 | (cp & 0x7F)`) and records
+which spellings of each gram occur. `collect_sparse_grams_folded` reads the original UTF-8 bytes and
+yields exactly the grams of `collect_sparse_grams_deque(&index_fold_bytes(content), ..)`, plus the
+`GramSpelling` of every occurrence (a letter mask and an uppercase mask with one bit per *character*
+of the gram) and both the character and the byte offset of its end. Bytes that are not valid UTF-8
+are caseless characters of their own. `collect_sparse_grams_folded_premix` reports
+`NGram::from_premix_key` keys so callers can deduplicate before the final mix.
+
+A *letter* is a character with distinct lowercase and uppercase forms under Unicode simple case
+folding (`is_cased`); it is *uppercase* when folding changes it (`É`, `Σ`, the final sigma `ς`, `ẞ`,
+the Kelvin sign), lowercase otherwise. The masks describe the occurrence, not the folded key, so
+characters that share a folded byte may differ in case information.
+
+On the query side, `append_char_with_case` (or `append_byte_with_case` for ASCII bytes),
+`consume_first_with_case` and `flush_with_case` take a per-character `QueryCase` (lower, upper or
+free) and report a `GramCase` (letters, fixed-upper and fixed-lower masks) for every emitted gram.
+`QueryCase::of_char` gives the requirement of an exact spelling. `state_with_case()` also drives
+`Eq`/`Hash`, so states with different case information never compare equal. How the masks are
+grouped or stored is up to the caller.
+
 ## Performance
 
 Throughput on an Apple M4 Max (the ~15 KB `benchmarks/fixtures/sample_code.txt` corpus):
