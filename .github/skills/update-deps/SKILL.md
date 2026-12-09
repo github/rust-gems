@@ -251,7 +251,7 @@ git push
 
 ### 8. Close superseded dependabot PRs
 
-For each dependabot PR that this update supersedes:
+After the replacement PR's CI is green, close each Dependabot PR it supersedes.
 
 ```bash
 gh pr close {dependabot_pr_number} --comment "Superseded by #{new_pr_number} which includes this update along with other {ecosystem} dependency updates."
