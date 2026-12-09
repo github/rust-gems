@@ -132,9 +132,10 @@ This is a Cargo workspace — always run from the repo root. All crate `Cargo.to
 **npm:**
 
 ```bash
-cd crates/string-offsets/js
-npm update
-npm install
+cd crates/string-offsets/js &&
+npm update &&
+npm install &&
+cd ../../..
 ```
 
 **github-actions:**
