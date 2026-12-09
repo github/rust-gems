@@ -99,7 +99,7 @@ Cross-reference and group all updates by ecosystem. Present a summary to the use
 - Which have security alerts (with severity, GHSA IDs, and advisory links)
 - Which dependabot PRs already exist
 
-**Flag high-risk upgrades.** Before proceeding, explicitly call out upgrades that carry elevated risk:
+Before proceeding, explicitly call out upgrades that carry elevated risk:
 
 - **Major version bumps** — likely contain breaking API changes
 - **Packages with wide blast radius** — for this repo, pay special attention to: `serde`, `itertools`, `regex-automata`, `wasm-bindgen`, `criterion`, and the Rust toolchain itself
