@@ -38,7 +38,7 @@ Supporting packages (not published): `bpe-tests`, `bpe-benchmarks`.
 ```bash
 make build     # cargo build --all-targets --all-features
 make build-js  # npm run compile in crates/string-offsets/js
-make lint      # cargo fmt --check + cargo clippy (deny warnings, forbid unwrap_used)
+make lint      # cargo fmt --check + cargo clippy (deny warnings, deny unwrap_used outside tests)
 make test      # cargo test + doc tests
 ```
 
