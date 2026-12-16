@@ -56,7 +56,7 @@ git fetch origin main
 git rev-parse --verify origin/main
 ```
 
-Detect which ecosystems have pending updates:
+Detect which ecosystems are present:
 
 ```bash
 [ -f Cargo.toml ] && echo "cargo"
