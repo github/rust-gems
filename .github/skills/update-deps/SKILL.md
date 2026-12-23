@@ -158,6 +158,8 @@ make build-js  # npm compile for string-offsets JS binding
 
 **If the build/lint/test fails:**
 
+To recover `make test` from a `model available` lookup error, restore Hugging Face tokenizer fixture access before rerunning the full target.
+
 1. Read the error output carefully
 2. Analyze what broke — likely API changes, type errors, or deprecation removals
 3. Make the necessary code changes to fix the breakage
