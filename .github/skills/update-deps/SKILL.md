@@ -56,8 +56,6 @@ git fetch origin main
 git rev-parse --verify origin/main
 ```
 
-Detect which ecosystems have pending updates:
-
 ```bash
 [ -f Cargo.toml ] && echo "cargo"
 ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null && echo "github-actions"
@@ -132,9 +130,8 @@ This is a Cargo workspace — always run from the repo root. All crate `Cargo.to
 **npm:**
 
 ```bash
-cd crates/string-offsets/js
-npm update
-npm install
+npm --prefix crates/string-offsets/js update &&
+  npm --prefix crates/string-offsets/js install
 ```
 
 **github-actions:**
@@ -160,6 +157,8 @@ make build-js  # npm compile for string-offsets JS binding
 ```
 
 **If the build/lint/test fails:**
+
+To recover `make test` from a `model available` lookup error, restore Hugging Face tokenizer fixture access before rerunning the full target.
 
 1. Read the error output carefully
 2. Analyze what broke — likely API changes, type errors, or deprecation removals
@@ -268,11 +267,10 @@ Report the final PR URL and a summary of what was done.
 
 ## Guidelines
 
-- **All PRs target `main`.** There is no separate dev branch.
 - **Never push to `main` directly.** Always work on a feature branch.
 - **Never push code that doesn't pass `make lint` and `make test`.** If you can't fix it in 3 tries, stop and ask.
 - **Be conservative with major version bumps.** If a major version update breaks things and the fix isn't obvious, skip that package and note it in the PR description.
-- **Regenerate lockfiles.** Always regenerate `Cargo.lock` and `package-lock.json` after updating — don't just edit manifests.
+- **Regenerate lockfiles.** Regenerate `Cargo.lock` for Cargo dependency updates and `crates/string-offsets/js/package-lock.json` for npm dependency updates instead of only editing manifests.
 - **One ecosystem at a time.** Complete the full cycle (update → build → push → PR → CI green) for one ecosystem before moving to the next.
 - **If no updates are needed** for an ecosystem, skip it and tell the user.
 - **Security alerts take priority.** Address security alerts first within each ecosystem.
@@ -284,6 +282,5 @@ Report the final PR URL and a summary of what was done.
 - **npm:** Look for `package.json` files to discover npm packages rather than hardcoding paths — the repo layout may change.
 - **WASM builds:** After updating `wasm-bindgen` or related deps, verify `make build-js` still works — WASM toolchain version mismatches are common.
 - **Rate limits:** If `gh api` hits rate limits, wait and retry. Report to user if persistent.
-- **Nothing to update:** Report cleanly and move to the next ecosystem (or exit).
 - **Merge conflicts on push:** Rebase on `main` and retry: `git fetch origin main && git rebase origin/main`.
 - **Branch already exists:** If `deps/{ecosystem}-updates-{date}` already exists, append a counter or ask user.
