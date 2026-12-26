@@ -19,16 +19,23 @@ pub(crate) struct BacktrackEncoder<'a> {
 }
 
 impl<'a> BacktrackEncoder<'a> {
-    pub(crate) fn new(bpe: &'a BytePairEncoding, text: &'a [u8]) -> Self {
-        Self::with_capacity(bpe, text, text.len() / 3)
+    pub(crate) fn with_capacity(bpe: &'a BytePairEncoding, text: &'a [u8], cap: usize) -> Self {
+        Self::with_next_token(bpe, text, cap, bpe.next_match(text))
     }
 
-    pub(crate) fn with_capacity(bpe: &'a BytePairEncoding, text: &'a [u8], cap: usize) -> Self {
+    /// Like [`Self::with_capacity`], for callers which already know the longest match at the
+    /// start of the text.
+    pub(crate) fn with_next_token(
+        bpe: &'a BytePairEncoding,
+        text: &'a [u8],
+        cap: usize,
+        next_token: Option<u32>,
+    ) -> Self {
         Self {
             bpe,
             text,
             tokens: Vec::with_capacity(cap),
-            next_token: bpe.next_match(text),
+            next_token,
             pos: 0,
             bitfield: BitField::new(text.len() + 1),
         }

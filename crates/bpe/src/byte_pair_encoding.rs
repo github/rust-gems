@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use aneubeck_daachorse::{DoubleArrayAhoCorasick, DoubleArrayAhoCorasickBuilder};
 use fnv::{FnvHashMap, FnvHasher};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -499,9 +499,28 @@ impl BytePairEncoding {
         last_token
     }
 
+    /// Returns the backtracking encoder for the text, or the token if the text is a single token.
+    /// The bytes of a token always encode to that token, i.e. there is nothing to search for then.
+    /// This is the common case for pre-tokenized text, and it needs none of the encoder's buffers.
+    fn backtrack<'a>(&'a self, text: &'a [u8]) -> Either<u32, BacktrackEncoder<'a>> {
+        let next_token = self.next_match(text);
+        match next_token {
+            Some(token) if self.token_len(token) == text.len() => Either::Left(token),
+            _ => Either::Right(BacktrackEncoder::with_next_token(
+                self,
+                text,
+                text.len() / 3,
+                next_token,
+            )),
+        }
+    }
+
     /// Counts the number tokens produced when encoding the text.
     pub fn count(&self, text: &[u8]) -> usize {
-        let mut enc = BacktrackEncoder::new(self, text);
+        let mut enc = match self.backtrack(text) {
+            Either::Left(_) => return 1,
+            Either::Right(enc) => enc,
+        };
         while enc.step().is_some() {}
         enc.count()
     }
@@ -510,7 +529,10 @@ impl BytePairEncoding {
     /// Otherwise, it returns none.
     /// This function can be faster than `count` when the token_limit is much smaller than the provided text.
     pub fn count_till_limit(&self, text: &[u8], token_limit: usize) -> Option<usize> {
-        let mut enc = BacktrackEncoder::new(self, text);
+        let mut enc = match self.backtrack(text) {
+            Either::Left(_) => return (token_limit >= 1).then_some(1),
+            Either::Right(enc) => enc,
+        };
         // When the text has exactly the desired number of tokens, then it could in theory happen that
         // the token_limit is exceeded before the end of the text is reached (and a different encoding is tested).
         // To be on the "safe" side, we add a little buffer for such cases.
@@ -542,7 +564,10 @@ impl BytePairEncoding {
     }
 
     pub fn encode_via_backtracking(&self, text: &[u8]) -> Vec<u32> {
-        let mut enc = BacktrackEncoder::new(self, text);
+        let mut enc = match self.backtrack(text) {
+            Either::Left(token) => return vec![token],
+            Either::Right(enc) => enc,
+        };
         while enc.step().is_some() {}
         enc.into_tokens()
     }
@@ -805,6 +830,36 @@ mod tests {
         let tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
         let bpe = BytePairEncoding::from_dictionary(tokens, None);
         let _ = bpe.token_bytes(999);
+    }
+
+    /// "ab" and "abc" are tokens, "abcd" is not, and the longest match "abc" of "abcab" is only
+    /// the start of the text.
+    #[test]
+    fn backtracking_handles_single_tokens() {
+        let tokens = (0..=255u8)
+            .map(|b| vec![b])
+            .chain([b"ab".to_vec(), b"abc".to_vec()]);
+        let bpe = BytePairEncoding::from_dictionary(tokens, None);
+        for (text, expected) in [
+            ("", vec![]),
+            ("a", vec![97]),
+            ("ab", vec![256]),
+            ("abc", vec![257]),
+            ("abcd", vec![257, 100]),
+            ("abcab", vec![257, 256]),
+            ("ba", vec![98, 97]),
+        ] {
+            let text = text.as_bytes();
+            assert_eq!(bpe.encode_via_backtracking(text), expected);
+            assert_eq!(bpe.encode_via_bitfield(text), expected);
+            assert_eq!(bpe.count(text), expected.len());
+            for limit in 0..4 {
+                assert_eq!(
+                    bpe.count_till_limit(text, limit),
+                    (expected.len() <= limit).then_some(expected.len())
+                );
+            }
+        }
     }
 
     #[test]

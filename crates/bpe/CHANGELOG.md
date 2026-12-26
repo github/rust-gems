@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Optimize `BytePairEncoding::count`, `BytePairEncoding::count_till_limit` and `BytePairEncoding::encode_via_backtracking` for texts which are a single token, the common case after pre-tokenization.
+
 ## [0.2.4](https://github.com/github/rust-gems/compare/bpe-v0.2.3...bpe-v0.2.4) - 2026-11-30
 
 ### Other
