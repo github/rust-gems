@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::hash::Hasher;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 use aneubeck_daachorse::{DoubleArrayAhoCorasick, DoubleArrayAhoCorasickBuilder};
@@ -11,6 +11,33 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::backtrack_encoder::BacktrackEncoder;
 use crate::bitfield::BitField;
+
+/// Hasher for a pair of token ids. It packs both ids into one word and needs a single
+/// multiplication, while FNV needs one for each of the eight bytes.
+#[derive(Default)]
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        // Not used for a pair of `u32`, but required by the trait.
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0 << 32) | u64::from(value);
+    }
+
+    fn finish(&self) -> u64 {
+        // The hash map uses the lowest and the highest bits of the hash, but a multiplication only
+        // mixes upwards. So, fold the well mixed upper half into the lower one.
+        let hash = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^ (hash >> 32)
+    }
+}
+
+type PairMap = HashMap<(u32, u32), u32, BuildHasherDefault<PairHasher>>;
 
 /// Representation of the byte pair dictionary.
 /// This struct provides various conversions.
@@ -28,7 +55,7 @@ pub struct BytePairEncoding {
     /// If the token is an original one, than the two tokens point back to itself.
     split_table: Vec<(u32, u32)>,
     /// Mapping from a pair of tokens to a merged token if such a merged token exists.
-    pair_lookup: FnvHashMap<(u32, u32), u32>,
+    pair_lookup: PairMap,
     /// An aho corasick automaton to find the next longest token in a byte sequence.
     #[serde(
         serialize_with = "serialize_daac",
@@ -183,7 +210,7 @@ fn next_match(longest_searcher: &DoubleArrayAhoCorasick<u32>, text: &[u8]) -> Op
 }
 
 fn is_valid_token_pair(
-    pair_lookup: &FnvHashMap<(u32, u32), u32>,
+    pair_lookup: &PairMap,
     split_table: &[(u32, u32)],
     mut token1: u32,
     mut token2: u32,
@@ -365,7 +392,7 @@ impl BytePairEncoding {
             .collect();
 
         let mut split_table = vec![];
-        let mut pair_lookup = FnvHashMap::default();
+        let mut pair_lookup = PairMap::default();
         // Reverse engineer the merge/split table.
         for (id, token) in token_iter(&all_tokens, &token_starts).enumerate() {
             let mut token1 = next_prefix_match[id];
@@ -778,9 +805,12 @@ pub fn create_test_bytes(bpe: &BytePairEncoding, min_bytes: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use aneubeck_daachorse::DoubleArrayAhoCorasick;
+    use std::hash::{BuildHasher, BuildHasherDefault};
 
-    use super::{hash_bytes, read_u32_le, validate_daac_bytes, BytePairEncoding};
+    use aneubeck_daachorse::DoubleArrayAhoCorasick;
+    use itertools::Itertools;
+
+    use super::{hash_bytes, read_u32_le, validate_daac_bytes, BytePairEncoding, PairHasher};
 
     /// The hash must not depend on the target. It keys the serialized `bytes_hash_to_token`,
     /// and a hardcoded hash factor is only collision-free for one particular mapping.
@@ -839,5 +869,20 @@ mod tests {
         bad_parent[first_output_parent_offset..first_output_parent_offset + 4]
             .copy_from_slice(&1u32.to_le_bytes());
         assert!(validate_daac_bytes(&bad_parent).is_err());
+    }
+
+    /// Dense token ids must spread over the bits which the hash map uses: the lowest ones select
+    /// the bucket and the 7 highest ones are compared before the key is.
+    #[test]
+    fn pair_hasher_spreads_dense_token_ids() {
+        let hasher = BuildHasherDefault::<PairHasher>::default();
+        let hashes = (0..256u32)
+            .flat_map(|token1| (0..256u32).map(move |token2| (token1, token2)))
+            .map(|pair| hasher.hash_one(pair))
+            .collect_vec();
+        // A random function fills 1 - 1/e = 63% of as many buckets as there are keys.
+        let buckets = hashes.iter().map(|hash| hash & 0xffff).unique().count();
+        assert!(buckets > hashes.len() * 6 / 10, "{buckets}");
+        assert_eq!(hashes.iter().map(|hash| hash >> 57).unique().count(), 128);
     }
 }
