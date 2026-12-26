@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Optimize the token pair lookup of `BytePairEncoding` with a cheaper hash function. This speeds up `count`, `encode_via_backtracking`, `encode_via_table` and the `AppendableEncoder`. The serialized format does not change.
+
 ## [0.2.4](https://github.com/github/rust-gems/compare/bpe-v0.2.3...bpe-v0.2.4) - 2026-11-30
 
 ### Other
