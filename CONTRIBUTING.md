@@ -59,7 +59,7 @@ The environment name must match the workflow's `environment:` exactly or the tok
 - [Using Pull Requests](https://help.github.com/articles/about-pull-requests/)
 - [GitHub Help](https://help.github.com)
 
-[fork]: https://github.com/github/rust-algos/fork
+[fork]: https://github.com/github/rust-gems/fork
 [pr]: https://github.com/github/rust-algos/compare
 [style]: https://doc.rust-lang.org/nightly/style-guide/
 [code-of-conduct]: CODE_OF_CONDUCT.md
