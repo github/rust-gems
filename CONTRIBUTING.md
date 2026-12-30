@@ -60,7 +60,7 @@ The environment name must match the workflow's `environment:` exactly or the tok
 - [GitHub Help](https://help.github.com)
 
 [fork]: https://github.com/github/rust-gems/fork
-[pr]: https://github.com/github/rust-algos/compare
+[pr]: https://github.com/github/rust-gems/compare
 [style]: https://doc.rust-lang.org/nightly/style-guide/
 [code-of-conduct]: CODE_OF_CONDUCT.md
 [license]: LICENSE
