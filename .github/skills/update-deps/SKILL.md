@@ -1,6 +1,6 @@
 ---
 name: update-deps
-description: Keep dependencies up-to-date. Discovers outdated deps via dependabot alerts/PRs, creates one PR per ecosystem, iterates until CI is green, then assigns for review.
+description: Keep dependencies up-to-date. Discovers outdated deps via dependabot alerts/PRs, creates PRs grouped by ecosystem, iterates until CI is green, then assigns for review.
 user-invocable: true
 ---
 
