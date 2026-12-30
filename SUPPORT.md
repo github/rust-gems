@@ -4,7 +4,7 @@
 
 This project uses GitHub issues to track bugs and feature requests. Please search the existing issues before filing new issues to avoid duplicates. For new issues, file your bug or feature request as a new issue.
 
-For help or questions about using this project, please start a [discussion](https://github.com/github/rust-algos/discussions).
+For help or questions about using this project, please start a [discussion](https://github.com/github/rust-gems/discussions).
 
 **Rust Algorithms** is under active development and maintained by GitHub staff **AND THE COMMUNITY**. We will do our best to respond to support, feature requests, and community questions in a timely manner.
 
