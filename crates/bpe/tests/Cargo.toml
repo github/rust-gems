@@ -6,6 +6,6 @@ publish = false
 [dependencies]
 bpe = { path = "../../bpe", features = ["rand"] }
 bpe-openai = { path = "../../bpe-openai" }
-itertools = "0.15"
+itertools = "0.16"
 rand = "0.10"
 tiktoken-rs = "0.12"
